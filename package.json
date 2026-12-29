@@ -5,16 +5,21 @@
   "main": "index.js",
   "scripts": {
     "dev": "wrangler dev",
-    "deploy": "wrangler deploy"
+    "deploy": "wrangler deploy",
+    "test": "node tests/webmail.test.js",
+    "test:browser": "node tests/browser.test.js",
+    "test:security": "node tests/security-audit-20261229.mjs"
   },
   "keywords": [],
   "author": "",
   "license": "ISC",
   "type": "module",
   "dependencies": {
-    "jose": "^6.1.2"
+    "jose": "^6.1.2",
+    "postal-mime": "4.3.1",
+    "sanitize-html": "2.19.0"
   },
   "devDependencies": {
-    "wrangler": "^4.100.0"
+    "wrangler": "4.177.0"
   }
 }

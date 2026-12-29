@@ -1,0 +1,58 @@
+import assert from 'node:assert/strict';
+import {readFile} from 'node:fs/promises';
+import {Miniflare,convertV4MiniflareOptions} from 'miniflare';
+import {generateKeyPair,exportJWK,SignJWT} from 'jose';
+import {receiveEmail,processInbox} from '../src/webmail/ingress.js';
+import {webmailRoutes} from '../src/webmail/routes.js';
+import worker from '../index.js';
+import {renderWebmail} from '../src/webmail/ui.js';
+const mf=new Miniflare(convertV4MiniflareOptions({modules:true,script:'export default {fetch(){return new Response("ok")}}',compatibilityDate:'2026-06-10',d1Databases:{MAIL_DB:'test-db'},r2Buckets:{MAIL_OBJECTS:'test-bucket'}}));
+const originalFetch=globalThis.fetch;
+let calls=0,sendKeys=[],mode='ok';
+try{
+ const db=await mf.getD1Database('MAIL_DB'),bucket=await mf.getR2Bucket('MAIL_OBJECTS');const env={MAIL_DB:db,MAIL_OBJECTS:bucket,WEBMAIL_ENABLED:'1',RESEND_API_KEY:'fake-key'};
+ const schema=([await readFile(new URL('../migrations/0001_webmail.sql',import.meta.url),'utf8'),await readFile(new URL('../migrations/0002_security.sql',import.meta.url),'utf8')].join('\n')).replace(/^--.*$/gm,'').split(';').map(x=>x.trim()).filter(Boolean);await db.batch(schema.map(s=>db.prepare(s)));
+ for(const [id,email,subject,role] of [['a','admin@example.com','alice','admin'],['b','other@example.com','bob','write'],['c','read@example.com','carol','read']]){await db.prepare('INSERT INTO mailboxes(id,address,inbound_enabled,outbound_enabled,created_at) VALUES(?,?,1,1,0)').bind(id,email).run();await db.prepare('INSERT INTO mailbox_members(mailbox_id,issuer,subject,role,created_at) VALUES(?,?,?,?,0)').bind(id,'https://team.example.com',subject,role).run();}
+ const actor={issuer:'https://team.example.com',subject:'alice'},bob={...actor,subject:'bob'},carol={...actor,subject:'carol'};
+ const api=async (path,method='GET',body,who=actor,headers={})=>{const req=new Request('https://mail.example.com/api/mailboxes'+path,{method,headers:{...(body===undefined?{}:{'Content-Type':'application/json',Origin:'https://mail.example.com','X-Webmail-Request':'1'}),...headers},...(body===undefined?{}:{body:JSON.stringify(body)})});const r=await webmailRoutes(req,env,who);assert.equal(r.headers.get('cache-control'),'private, no-store');if(r.headers.get('Content-Type')?.includes('application/json'))return [r.status,await r.json()];return [r.status,await r.text()];};
+ let res=await api('');assert.equal(res[1].mailboxes.length,1);assert.equal(res[1].mailboxes[0].id,'a');assert.equal((await api('/b/messages'))[0],404);assert.equal((await api('/a/messages','GET',undefined,bob))[0],404);assert.equal((await api('/c/drafts','POST',{text:'x'},carol))[0],404);assert.equal((await api('/a/drafts','POST',{text:'x'},actor,{Origin:'https://evil.example.com'}))[0],403);
+ const raw='From: Sender <sender@example.net>\r\nTo: other@example.com\r\nReply-To: reply@example.net\r\nSubject: =?UTF-8?B?5Lit5paH?=\r\nMessage-ID: <test@example.net>\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary="abc"\r\n\r\n--abc\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nHello from external!\r\n--abc\r\nContent-Type: text/plain; name="x.txt"\r\nContent-Disposition: attachment; filename="x.txt"\r\nContent-Transfer-Encoding: base64\r\n\r\naGVsbG8=\r\n--abc--\r\n';
+ const incoming=(to,src=raw)=>{const b=new TextEncoder().encode(src);let rejected=false;return {to,from:'sender@example.net',rawSize:b.length,raw:new Blob([b]).stream(),setReject(){rejected=true;},get rejected(){return rejected;}};};
+ let unknown=incoming('invalid@example.com');await receiveEmail(unknown,env);assert(unknown.rejected);
+ // Simulated storage outage must fail SMTP handling, not acknowledge an unpersisted message.
+ const failedStorage={...env,MAIL_OBJECTS:{put:async()=>{throw Error('fixture R2 outage');}}};
+ await assert.rejects(receiveEmail(incoming('admin@example.com'),failedStorage),/fixture R2 outage/);
+ assert.equal((await api('/a/messages'))[1].items.length,0);
+ // Simulate a failure after raw R2 persistence and before the D1 accept transaction.
+ const failedCommit={...env,MAIL_DB:{prepare:db.prepare.bind(db),batch:async()=>{throw Error('fixture D1 commit outage');}}};
+ await assert.rejects(receiveEmail(incoming('other@example.com'),failedCommit),/fixture D1 commit outage/);
+ assert.equal((await api('/b/messages','GET',undefined,bob))[1].items.length,0);
+ await db.prepare("UPDATE ingress SET updated_at=0 WHERE mailbox_id='b' AND state='pending'").run();await processInbox(env);
+ assert.equal((await api('/b/messages','GET',undefined,bob))[1].items.length,1);
+ await db.prepare("UPDATE messages SET folder='archive' WHERE mailbox_id='b'").run();
+ await receiveEmail(incoming('admin@example.com'),env);let list=await api('/a/messages');assert.equal(list[1].items.length,1);const mid=list[1].items[0].id;assert.equal(list[1].items[0].ingress_state,'stored');assert.equal((await api('/b/messages','GET',undefined,bob))[1].items.length,0);assert.equal((await api('/a/messages/'+mid+'/raw'))[1],raw);
+ await processInbox(env);let m=(await api('/a/messages/'+mid))[1];assert.equal(m.subject,'中文');assert.equal(m.sender,'sender@example.net');assert.match(m.text,/Hello from external/);assert.deepEqual(m.replyTo,['reply@example.net']);assert.equal(m.attachments.length,1);assert.equal((await api('/a/attachments/'+m.attachments[0].id))[1],'hello');assert.equal((await api('/b/attachments/'+m.attachments[0].id,'GET',undefined,bob))[0],404);assert.equal((await api('/a/messages?folder=inbox&q=中文'))[1].items.length,1);
+ const th=m.thread_id;assert.equal((await api('/a/threads/'+th))[1].items.length,1);assert.equal((await api('/a/messages/'+mid,'PATCH',{unread:false,starred:true}))[0],200);assert.equal((await api('/a/messages?folder=starred'))[1].items.length,1);await api('/a/messages/'+mid,'PATCH',{folder:'trash'});assert.equal((await api('/a/messages?folder=trash'))[1].items.length,1);await api('/a/messages/'+mid,'PATCH',{folder:'restore'});
+ await receiveEmail(incoming('admin@example.com'),env);await processInbox(env);assert.equal((await api('/a/messages'))[1].items.length,2);assert((await api('/a/messages'))[1].items.some(x=>x.ingress_state==='possible_duplicate'));
+ // No actual mail is sent; only the Resend URL is intercepted. Miniflare uses internal requests.
+ globalThis.fetch=async (url,opts)=>{if(String(url)==='https://api.resend.com/emails'){calls++;sendKeys.push(opts.headers['Idempotency-Key']);const body=JSON.parse(opts.body);assert.equal(body.from,'admin@example.com');assert.equal(body.to[0],'reply@example.net');if(mode==='timeout')throw Error('fake timeout');return Response.json({id:'fake-provider-'+calls});}return originalFetch(url,opts);};
+ const compose={to:'reply@example.net',subject:'Re: 中文',text:'Thanks',attachments:[{filename:'answer.txt',content:'aGVsbG8=',contentType:'text/plain'}],parentId:mid,mode:'reply',from:'evil@example.com'};
+ res=await api('/a/drafts','POST',compose);assert.equal(res[0],201);let d=res[1];assert.equal((await api('/a/messages/'+d.id))[1].draftAttachments.length,1);assert.equal((await api('/a/drafts/'+d.id,'PATCH',{...compose,version:1}))[0],409);
+ const saved=await api('/a/drafts/'+d.id,'PATCH',{...compose,text:'Thanks again',version:d.version});assert.equal(saved[0],200);d=saved[1];assert.equal((await api('/a/drafts/'+d.id+'/send','POST',{version:1}))[0],409);let sent=await api('/a/drafts/'+d.id+'/send','POST',{version:d.version});assert.equal(sent[0],200);assert.equal(sent[1].state,'accepted');assert.equal(calls,1);assert.equal((await api('/a/drafts/'+d.id+'/send','POST',{version:d.version}))[1].state,'accepted');assert.equal(calls,1);assert.equal((await api('/a/messages?folder=sent'))[1].items.length,1);assert.equal((await api('/a/messages/'+d.id))[1].text,'Thanks again');assert.equal((await api('/a/drafts/'+d.id,'PATCH',{...compose,version:d.version}))[0],409);
+ mode='timeout';const d2=(await api('/a/drafts','POST',compose))[1];let u=await api('/a/drafts/'+d2.id+'/send','POST',{version:d2.version});assert.equal(u[1].state,'unknown');assert.equal((await api('/a/drafts/'+d2.id+'/send','POST',{version:d2.version}))[1].state,'unknown');assert.equal(calls,2);assert.notEqual(sendKeys[0],sendKeys[1]);
+ const unauth=await worker.fetch(new Request('https://mail.example.com/api/mailboxes'),env);assert([401,403].includes(unauth.status));assert.equal((await worker.fetch(new Request('https://mail.example.com/api/mailboxes'),{})).status,404);assert.equal((await worker.fetch(new Request('https://mail.example.com/api/legacy',{method:'POST'}),{})).status,404);
+ // Verify the actual Worker Access JWT gate using a synthetic, locally generated key and JWKS.
+ const {publicKey,privateKey}=await generateKeyPair('RS256');const jwk=await exportJWK(publicKey);Object.assign(jwk,{kid:'fixture-key',alg:'RS256',use:'sig'});
+ const gateEnv={...env,ACCESS_TEAM_DOMAIN:'https://team.example.com',ACCESS_AUD:'fixture-audience',FROM_EMAIL:'admin@example.com',CLIENT_TOKEN:'fixture-client-token'};
+ globalThis.fetch=async (url,opts)=>{if(String(url)==='https://team.example.com/cdn-cgi/access/certs')return Response.json({keys:[jwk]});if(String(url)==='https://api.resend.com/emails'){const body=JSON.parse(opts.body);assert.equal(body.from,'admin@example.com');return Response.json({id:'legacy-fixture-id'});}return originalFetch(url,opts);};
+ const sign=(sub,audience='fixture-audience',expires=true)=>{let jwt=new SignJWT({email:sub+'@example.com'}).setProtectedHeader({alg:'RS256',kid:'fixture-key'}).setIssuer('https://team.example.com').setAudience(audience).setSubject(sub).setIssuedAt();if(expires)jwt=jwt.setExpirationTime('5m');return jwt.sign(privateKey);};
+ const aliceJWT=await sign('alice'),bobJWT=await sign('bob'),wrongJWT=await sign('alice','wrong-audience'),noExpiryJWT=await sign('alice','fixture-audience',false);
+ const w=(path,token,method='GET',body)=>worker.fetch(new Request('https://mail.example.com'+path,{method,headers:{...(token?{'cf-access-jwt-assertion':token}:{}),...(body?{'Content-Type':'application/json',Origin:'https://mail.example.com'}:{})},...(body?{body:JSON.stringify(body)}:{})}),gateEnv);
+ assert.equal((await w('/',aliceJWT)).status,200);assert.equal((await w('/api/mailboxes',wrongJWT)).status,403);assert.equal((await w('/api/mailboxes',noExpiryJWT)).status,403);assert.equal((await w('/api/mailboxes/a/messages',bobJWT)).status,404);
+ assert.equal((await w('/compose',bobJWT)).status,403);assert.equal((await w('/compose',aliceJWT)).status,200);
+ const legacy=await worker.fetch(new Request('https://mail.example.com/api/legacy',{method:'POST',headers:{Authorization:'Bearer fixture-client-token','Content-Type':'application/json'},body:JSON.stringify({to:'recipient@example.net',subject:'Test',text:'Synthetic'})}),gateEnv);assert.equal(legacy.status,200);assert.equal((await legacy.json()).id,'legacy-fixture-id');
+ assert.equal((await worker.fetch(new Request('https://mail.example.com/api/mailboxes',{headers:{Authorization:'Bearer fixture-client-token'}}),gateEnv)).status,401);
+ const old=await worker.fetch(new Request('https://mail.example.com/',{headers:{'cf-access-jwt-assertion':aliceJWT}}),{...gateEnv,WEBMAIL_ENABLED:'0'});assert.equal(old.status,200);assert.match(await old.text(),/写邮件/);
+ const ui=renderWebmail('test-nonce');assert(ui.includes('aria-label="Mail folders"'));assert(ui.includes('Legacy rich-text composer'));assert(!ui.includes('RESEND_API_KEY'));
+ console.log('PASS: real local D1/R2, SMTP envelope isolation, raw MIME, attachment ACL, Chinese headers, folders, duplicate retention, drafts, CAS, mock send + idempotence, unknown state, closed legacy access.');
+}finally{globalThis.fetch=originalFetch;await mf.dispose();}

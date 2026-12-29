@@ -79,23 +79,23 @@ https://email.example.com/
 - **Subject 头注入防护**：Subject 中的 CR/LF 及控制字符会被替换为空格，并限制总字节数不超 998 字节。
 - **附件大小重算**：附件大小按 base64 内容实际解码字节数计算，不再信任客户端传入的 `size` 字段，避免绕过 10 MB 限制。
 - **CLIENT_TOKEN 恒定时间比较**：规避时序攻击。
-- **速率限制**：同一发件人在 60 秒内最多 10 次发信，超限返回 `429`（基于 isolate 滑动窗口，尽力而为；强一致限流请改用 KV / Durable Object）。
-- **审计日志**：Worker 输出发信成功/失败日志，含发件人、收件人、主题、Resend ID，便于在 Cloudflare 仪表盘查询。
+- **速率限制**：传统网关在读请求前执行每 isolate 10 次/分钟的尽力限流；Webmail 模式用 D1 原子计数限制帐号、邮箱与全局收件人数，传统独立模式建议同时配置 Cloudflare 边缘限流。
+- **审计日志**：仅记录发送状态及供应商 ID；Webmail 在私有 D1 记录操作者，不记录正文、主题、收件人到应用日志。
 - **Resend 非 JSON 响应容错**：Resend 返回 502/HTML 时不再崩溃，返回可读错误信息。
 - **Resend 请求超时**：对 Resend 的请求加 15s 超时，避免下游慢响应拖垮 Worker，超时返回 `502`。
-- **CORS**：全端点启用 CORS（`Access-Control-Allow-Origin: *`），处理 `OPTIONS` 预检；鉴权仍由各路由强制执行，`*` 安全是因为 Access JWT 走边缘注入头而非浏览器凭证。
+- **同源限制**：网页发件必须是同源 JSON 请求，不启用通配 CORS；旧 Client Token 接口用于服务器之间调用。
 - **健康检查**：`GET /health` 不鉴权返回存活状态，便于 Cloudflare/外部监控。
 - **附件文件名安全化**：附件文件名会剥离路径分隔符与控制字符，防止路径穿越或非法文件名进入下游。
 - **邮箱地址严格校验**：`isValidEmail` 改用 RFC 风格正则，限制长度、禁止首尾点与连续点，挡住明显的脏数据。
 - **链接协议白名单**：写信页“插入链接”改为自定义弹窗，仅允许 `http`/`https`/`mailto`，拒绝 `javascript:`/`data:` 等可被用于 XSS 的危险协议。
 - **rate-limit bucket 清理**：长时间运行的 isolate 会清理过期计数桶，避免陈旧 key 累积内存。
-- **HTML 正文 sanitize**：邮件 html 正文在 Worker 内做轻量 sanitize，移除 `<script>`/`<iframe>`/`<object>`/`<embed>`/`<form>`、`on*` 事件处理器、`javascript:`/`data:`/`vbscript:`/`file:` URL 与 HTML 注释，作为纵深防御。
+- **HTML 正文清理**：使用 HTML 解析器及标签、属性、协议和样式白名单。Webmail 入站正文只作为文本渲染。
 - **安全响应头**：compose 页加 `X-Content-Type-Options: nosniff` 与 `Referrer-Policy: no-referrer`。
 - **Ctrl/Cmd+Enter 发送**：写信页支持快捷键提交。
 - **附件拖拽上传**：附件区支持拖拽文件添加。
 - **前后端邮箱校验一致**：前端 `isValidEmail` 与后端同步为 RFC 风格严格校验。
 - **CSP + nonce**：compose 页加 `Content-Security-Policy`，内联 style/script 用每次请求随机 `nonce` 授权，`default-src 'none'` 阻止任何外部资源加载与注入。
-- **/health 上游探测**：`GET /health?upstream=1` 可选探测 Resend API 联通性（`GET /domains`，不消耗发信配额），返回 `upstream`/`upstreamStatus`/`upstreamOk` 字段。
+- **/health 上游探测**：公开 `/health` 仅存活检查；`GET /health?upstream=1` 必须有有效 Access 登录，Webmail 模式还需发件权限。
 - **防重复提交**：前端 submit 加 `isSending` 重入守卫，避免 Ctrl+Enter 快连按或双击发送多封。
 - **前端 fetch 超时**：前端发信请求加 20s `AbortController` 超时，超时返回可读提示。
 - **链接自动补 https**：插入链接弹窗中输入 `example.com` 会自动补全为 `https://example.com`，无需手动输协议。
@@ -124,3 +124,8 @@ https://email.example.com/
 ```
 
 > ℹ️ 想从 Cloudflare Access 外部调用，需在 Access 应用里给 `/api/legacy` 加**路径排除**，或签发 **Service Token** 并附带 `CF-Access-Client-Id` / `CF-Access-Client-Secret` 请求头。否则请求会被 302 重定向到登录页。
+
+
+## 可选 Webmail v2
+
+默认保持原发件网关；可选 Webmail 支持 Cloudflare Email Routing 收件、私有 R2、D1 邮件索引、收件箱、草稿和 Resend 发件。参见 [设计文档](docs/webmail-design.md) 和 [独立测试部署指南](docs/webmail-deployment.md)。真实测试完成之前不要修改正式域名 MX。

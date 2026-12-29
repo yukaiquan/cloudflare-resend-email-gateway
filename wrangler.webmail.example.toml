@@ -1,0 +1,18 @@
+# Copy to a private deployment config (do not commit actual resource IDs).
+name = 'cloudflare-resend-email-gateway-webmail-test'
+main = 'index.js'
+compatibility_date = '2026-06-10'
+workers_dev = false
+[vars]
+WEBMAIL_ENABLED = '1'
+# ACCESS_TEAM_DOMAIN, ACCESS_AUD and FROM_EMAIL: set for your test domain.
+[[d1_databases]]
+binding = 'MAIL_DB'
+database_name = 'webmail-test-db'
+database_id = '00000000-0000-0000-0000-000000000001'
+migrations_dir = 'migrations'
+[[r2_buckets]]
+binding = 'MAIL_OBJECTS'
+bucket_name = 'webmail-test-private'
+[triggers]
+crons = ['*/2 * * * *']

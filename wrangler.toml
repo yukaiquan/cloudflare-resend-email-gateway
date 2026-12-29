@@ -8,3 +8,6 @@ workers_dev = false
 # 写信页面和 /api/send 会校验 Cloudflare Access JWT；需要在 Worker 变量中配置：
 # ACCESS_TEAM_DOMAIN = "https://<your-team>.cloudflareaccess.com"
 # ACCESS_AUD = "<Zero Trust 应用的 Application Audience (AUD) Tag>"
+
+# Webmail is opt-in. Existing deployments remain compose-only by default.
+# See wrangler.webmail.example.toml for D1/R2 and Cron bindings.

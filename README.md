@@ -74,23 +74,23 @@ Recommended Access setup:
 - **Subject header injection protection**: CR/LF and control characters in the subject are replaced with spaces, and the total byte length is capped at 998.
 - **Attachment size recomputation**: Attachment size is computed from the actual decoded base64 bytes, ignoring the client-supplied `size` field, preventing the 10 MB limit from being bypassed.
 - **Constant-time `CLIENT_TOKEN` comparison**: Mitigates timing attacks.
-- **Rate limiting**: A single sender is limited to 10 sends per 60 seconds; excess requests return `429`. (Isolate-scoped best-effort sliding window; for strong consistency use KV or Durable Objects.)
-- **Audit logging**: The Worker emits send success/failure logs (sender, recipients, subject, Resend ID) viewable in the Cloudflare dashboard.
+- **Rate limiting**: the standalone gateway applies a best-effort 10/minute per-isolate limit before request parsing. Webmail mode uses atomic D1 per-actor, per-mailbox and account recipient budgets; configure edge limits for the standalone gateway.
+- **Audit logging**: minimal send status and provider ID; Webmail records authenticated sender actor in private D1. No message content, subject, or recipient in application logs.
 - **Resend non-JSON response handling**: When Resend returns a 502/HTML body, the Worker no longer crashes and instead returns a readable error.
 - **Resend request timeout**: Requests to Resend have a 15s timeout to prevent slow upstream responses from holding the Worker; timeouts return `502`.
-- **CORS**: All routes enable CORS (`Access-Control-Allow-Origin: *`) and handle `OPTIONS` preflight. Authentication is still enforced per route; `*` is safe because the Access JWT is delivered via an edge-injected header, not browser credentials.
+- **Same-origin**: browser sending enforces same-origin JSON requests. No wildcard CORS. Legacy Client Token API is intended for server-to-server use.
 - **Health check**: `GET /health` returns liveness without authentication, for Cloudflare/external monitoring.
 - **Attachment filename sanitization**: Filenames have path separators and control characters stripped to prevent path traversal and invalid filenames reaching downstream.
 - **Stricter email validation**: `isValidEmail` uses an RFC-style regex with length limits, no leading/trailing dots, and no consecutive dots to reject obviously bad data.
 - **Link protocol allowlist**: The compose page's insert-link dialog only allows `http`/`https`/`mailto`, rejecting `javascript:`/`data:` and similar XSS-prone protocols.
 - **Rate-limit bucket cleanup**: Long-running isolates evict expired counter buckets to avoid stale-key memory accumulation.
-- **HTML body sanitization**: The email html body is lightly sanitized in the Worker — `<script>`/`<iframe>`/`<object>`/`<embed>`/`<form>` tags, `on*` event handlers, `javascript:`/`data:`/`vbscript:`/`file:` URLs, and HTML comments are stripped as defense in depth.
+- **HTML body sanitization**: parser-based tag, attribute, URL and style allowlists. Incoming Webmail content is rendered as text, not arbitrary HTML.
 - **Security response headers**: The compose page adds `X-Content-Type-Options: nosniff` and `Referrer-Policy: no-referrer`.
 - **Ctrl/Cmd+Enter to send**: The compose page supports keyboard shortcut submission.
 - **Attachment drag-and-drop**: The attachment area supports dragging files in.
 - **Consistent email validation**: The frontend `isValidEmail` matches the backend RFC-style strict validation.
 - **CSP + nonce**: The compose page sets `Content-Security-Policy`; inline style/script are authorized via a per-request random `nonce`, and `default-src 'none'` blocks any external resource loading or injection.
-- **/health upstream probe**: `GET /health?upstream=1` optionally probes Resend API reachability (`GET /domains`, no send quota consumed) and returns `upstream`/`upstreamStatus`/`upstreamOk` fields.
+- **/health upstream probe**: public `/health` is liveness only; `GET /health?upstream=1` requires a valid Access login and, in Webmail mode, sending authorization.
 - **Duplicate-submit guard**: The frontend submit handler uses an `isSending` reentrancy guard to prevent double sends from rapid Ctrl+Enter or double-click.
 - **Frontend fetch timeout**: The frontend send request has a 20s `AbortController` timeout with a readable message on timeout.
 - **Link auto-https**: In the insert-link dialog, typing `example.com` is automatically promoted to `https://example.com` without manually entering the protocol.
@@ -117,3 +117,8 @@ The legacy token API is available at `POST /api/legacy` (moved from `POST /` to 
 ```
 
 > ℹ️ To use this from outside Cloudflare Access, add a **path exclusion** for `/api/legacy` in your Access application, or issue a **Service Token** and send `CF-Access-Client-Id` / `CF-Access-Client-Secret` headers. Without bypassing Access, requests are 302-redirected to the login page.
+
+
+## Optional Webmail v2
+
+The existing send-only gateway remains the default. An optional Webmail mode supports Cloudflare Email Routing, private R2, D1 mailboxes, inbox, drafts and Resend sending. See [design](docs/webmail-design.md) and [isolated deployment guide](docs/webmail-deployment.md). Do not change existing MX records before end-to-end tests.

@@ -1,4 +1,11 @@
 import { createRemoteJWKSet, jwtVerify } from "jose";
+import cleanHtml from "sanitize-html";
+import { enabled as webmailEnabled, ready as webmailReady, response as privateResponse, one as mailOne, emailAddress as mailAddress, readJson, readBytes, HttpError, digest, filename as safeFilename } from "./src/webmail/common.js";
+import { receiveEmail, processInbox } from "./src/webmail/ingress.js";
+import { recoverOutbox } from "./src/webmail/outbox.js";
+import { webmailRoutes } from "./src/webmail/routes.js";
+import { renderWebmail } from "./src/webmail/ui.js";
+import { validBase64, outboundBudget, pruneRateBuckets } from "./src/webmail/security.js";
 
 const JSON_HEADERS = {
   "Content-Type": "application/json; charset=utf-8",
@@ -21,10 +28,15 @@ export default {
   async fetch (request, env) {
     const url = new URL(request.url);
 
-    // CORS 预检：所有路由统一处理。允许任意来源，但鉴权仍由各路由强制执行。
-    // 注意：携带凭证（Cookie/JWT）时浏览器要求 ACAO 不能为 *；这里 Access JWT
-    // 走 cf-access-jwt-assertion 头（Cloudflare 边缘注入），不依赖浏览器凭证，
-    // 因此 * 是安全的。legacy API 用 Authorization 头，也不依赖 cookie。
+    // Private mail data is same-origin only; never inherit the legacy API CORS policy.
+    if (url.pathname === "/api/mailboxes" || url.pathname.startsWith("/api/mailboxes/")) {
+      if (!webmailEnabled(env)) return privateResponse({error:"Not Found"},404);
+      const access = await requireAccess(request, env);
+      if (!access.ok) return privateResponse({error:"Authentication required"},access.response.status);
+      return webmailRoutes(request, env, access);
+    }
+
+    // No arbitrary cross-origin browser permissions; server-to-server Client Token API needs no CORS.
     if (request.method === "OPTIONS") {
       return new Response(null, {
         status: 204,
@@ -37,7 +49,11 @@ export default {
     // 用于深度健康检查；默认不探测以避免消耗 Resend 配额。
     if (request.method === "GET" && url.pathname === "/health") {
       const base = { ok: true, ts: Date.now() };
-      if (url.searchParams.get("upstream") === "1" && env.RESEND_API_KEY) {
+      if (url.searchParams.get("upstream") === "1") {
+        const access = await requireAccess(request,env);
+        if (!access.ok) return access.response;
+        if (webmailEnabled(env) && !(await legacyComposeAllowed(env,access))) return privateResponse({error:"Forbidden"},403);
+        if (!env.RESEND_API_KEY) return privateResponse({ok:false,upstream:"not configured"},503);
         try {
           const controller = new AbortController();
           const timeout = setTimeout(() => controller.abort(), 5_000);
@@ -54,32 +70,38 @@ export default {
             upstreamStatus: upstream.status,
             upstreamOk: upstream.ok,
           }, 200, corsHeaders());
-        } catch (err) {
-          const isTimeout = err && (err.name === "AbortError" || /abort/i.test(err.message || ""));
-          return jsonResponse({
-            ...base,
-            upstream: isTimeout ? "timeout" : "unreachable",
-            error: err.message || String(err),
-          }, 200, corsHeaders());
+        } catch {
+          return jsonResponse({...base, upstream:"unavailable"},503);
         }
       }
       return jsonResponse(base, 200, corsHeaders());
     }
 
-    if (request.method === "GET" && url.pathname === "/") {
+    if (request.method === "GET" && (url.pathname === "/" || url.pathname === "/compose")) {
       const access = await requireAccess(request, env);
       if (!access.ok) return access.response;
       // 每次请求生成随机 nonce，授权内联 style/script；CSP 阻止其他注入。
       const nonce = crypto.randomUUID();
+      if (url.pathname === "/" && webmailEnabled(env)) {
+        if (!webmailReady(env)) return privateResponse({error:"Webmail storage not configured"},503);
+        if (!access.subject || !access.issuer) return privateResponse({error:"Stable Access identity required"},403);
+        return htmlResponse(renderWebmail(nonce), nonce);
+      }
+      if (webmailEnabled(env) && !(await legacyComposeAllowed(env, access))) return privateResponse({error:"No permission for the configured legacy sender"},403);
       return htmlResponse(renderComposePage(request, env, access.userEmail, nonce), nonce);
     }
 
     if (request.method === "POST" && url.pathname === "/api/send") {
       const access = await requireAccess(request, env);
       if (!access.ok) return access.response;
+      if (request.headers.get("Origin") !== url.origin) return privateResponse({error:"Cross-site request rejected"},403);
+      if (webmailEnabled(env)) {
+        if (!(await legacyComposeAllowed(env,access))) return privateResponse({error:"No permission for the configured legacy sender"},403);
+      }
       return handleSendRequest(request, env, {
         requireClientToken: false,
-        accessUser: access.userEmail,
+        accessUser: access.subject,
+        accessActor: access,
       });
     }
 
@@ -100,14 +122,29 @@ export default {
 
     return jsonResponse({ error: "Not Found" }, 404, corsHeaders());
   },
+  async email(message, env) { await receiveEmail(message, env); },
+  async scheduled(_controller, env) {
+    if (webmailEnabled(env) && webmailReady(env)) {
+      await processInbox(env);
+      await recoverOutbox(env);
+      await pruneRateBuckets(env);
+    }
+  },
 };
+
+async function legacyComposeAllowed(env, access) {
+  if (!webmailReady(env) || !access.subject || !access.issuer) return false;
+  const configured = String(env.FROM_EMAIL || "").trim();
+  const address = mailAddress(configured.match(/<([^<>]+)>$/)?.[1] || configured);
+  if (!address) return false;
+  try { return Boolean(await mailOne(env, `SELECT b.id FROM mailboxes b JOIN mailbox_members a ON b.id=a.mailbox_id WHERE b.address=? COLLATE NOCASE AND b.outbound_enabled=1 AND a.issuer=? AND a.subject=? AND a.role IN ('write','admin')`,address,access.issuer,access.subject)); }
+  catch { return false; }
+}
 
 function corsHeaders () {
   return {
-    "Access-Control-Allow-Origin": "*",
-    "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-    "Access-Control-Allow-Headers": "Content-Type, Authorization, cf-access-jwt-assertion",
-    "Access-Control-Max-Age": "86400",
+    "Cache-Control": "private, no-store",
+    "X-Content-Type-Options": "nosniff",
   };
 }
 
@@ -137,11 +174,13 @@ async function requireAccess (request, env) {
     const { payload } = await jwtVerify(token, jwks, {
       issuer: teamDomain,
       audience,
+      algorithms: ["RS256"],
+      requiredClaims: ["exp", "sub", "iat", "email"],
     });
 
     // email 只信任 JWT payload，绝不 fallback 到请求头（Cf-Access-Authenticated-User-Email
     // 是请求头，客户端可伪造）。
-    if (!payload.email) {
+    if (typeof payload.email !== "string" || !payload.email || typeof payload.sub !== "string" || !payload.sub) {
       return {
         ok: false,
         response: jsonResponse({ error: "Cloudflare Access token missing email claim." }, 403),
@@ -150,6 +189,8 @@ async function requireAccess (request, env) {
     return {
       ok: true,
       userEmail: String(payload.email),
+      issuer: typeof payload.iss === "string" ? payload.iss : null,
+      subject: typeof payload.sub === "string" && typeof payload.exp === "number" ? payload.sub : null,
     };
   } catch {
     return {
@@ -190,7 +231,9 @@ async function handleSendRequest (request, env, options) {
       authenticatedUser = "legacy-client-token";
     }
 
-    const payload = await request.json();
+    if (options.accessUser) authenticatedUser = options.accessUser;
+    if (!checkRateLimit(authenticatedUser || "anonymous")) return jsonResponse({error:"Rate limit exceeded. Please retry shortly."},429);
+    const payload = await readJson(request);
     const normalized = normalizeEmailPayload(payload);
     if (normalized.error) {
       return jsonResponse({ error: normalized.error }, 400);
@@ -209,15 +252,19 @@ async function handleSendRequest (request, env, options) {
       }, 500);
     }
 
-    if (options.accessUser) authenticatedUser = options.accessUser;
-
-    // 速率限制（按发件人 + isolate 内滑动窗口，尽力而为）。
-    const rateLimitKey = authenticatedUser || "anonymous";
-    if (!checkRateLimit(rateLimitKey)) {
-      return jsonResponse({
-        error: "Rate limit exceeded. Please retry shortly.",
-      }, 429);
+    // With Webmail storage enabled, share persistent recipient and account budgets.
+    if (webmailEnabled(env)) {
+      if (!webmailReady(env)) return jsonResponse({error:"Sending temporarily unavailable"},503);
+      const configured = String(fromEmail).trim();const address=mailAddress(configured.match(/<([^<>]+)>$/)?.[1]||configured);
+      const mb=address?await mailOne(env,'SELECT id, outbound_enabled FROM mailboxes WHERE address=? COLLATE NOCASE',address):null;
+      if (mb && !mb.outbound_enabled) return jsonResponse({error:"Sending is disabled"},403);
+      const principal=options.accessActor||{issuer:"legacy-client",subject:"system"};
+      await outboundBudget(env,mb?.id||"legacy-system",principal,normalized.to.length+(normalized.cc?.length||0)+(normalized.bcc?.length||0));
+      if(options.accessActor && !(await legacyComposeAllowed(env,options.accessActor)))return jsonResponse({error:"Sending permission revoked"},403);
     }
+    const rawIdempotency=request.headers.get("Idempotency-Key");
+    if(rawIdempotency&&!/^[A-Za-z0-9._:-]{1,128}$/.test(rawIdempotency))return jsonResponse({error:"Invalid idempotency key"},400);
+    const idempotencyKey=rawIdempotency?"gateway-"+await digest(JSON.stringify([authenticatedUser,rawIdempotency])):null;
 
     // 给 Resend 加 15s 超时，避免下游慢响应拖垮 Worker。
     const controller = new AbortController();
@@ -229,6 +276,7 @@ async function handleSendRequest (request, env, options) {
         headers: {
           Authorization: `Bearer ${env.RESEND_API_KEY}`,
           "Content-Type": "application/json",
+          ...(idempotencyKey ? {"Idempotency-Key":idempotencyKey}:{}),
         },
         body: JSON.stringify({
           from: fromEmail,
@@ -248,14 +296,10 @@ async function handleSendRequest (request, env, options) {
       const isTimeout = err && (err.name === "AbortError" || /abort/i.test(err.message || ""));
       console.warn(JSON.stringify({
         event: "send_failed",
-        user: authenticatedUser,
-        to: normalized.to,
-        subject: normalized.subject.slice(0, 80),
         status: "upstream_error",
-        error: err.message || String(err),
       }));
       return jsonResponse({
-        error: isTimeout ? "Upstream timeout. Please retry." : (err.message || "Upstream request failed"),
+        error: "Send status unknown. Verify before retrying; reuse the same idempotency key.",
       }, 502, corsHeaders());
     } finally {
       clearTimeout(timeout);
@@ -265,28 +309,21 @@ async function handleSendRequest (request, env, options) {
     if (!response.ok) {
       console.warn(JSON.stringify({
         event: "send_failed",
-        user: authenticatedUser,
-        to: normalized.to,
-        subject: normalized.subject.slice(0, 80),
         status: response.status,
-        resendError: data,
       }));
-      return jsonResponse({ success: false, error: data }, response.status);
+      return jsonResponse({ success: false, error: "Mail provider rejected or could not confirm the request." }, response.status);
     }
 
     console.info(JSON.stringify({
       event: "send_ok",
-      user: authenticatedUser,
-      to: normalized.to,
-      cc: normalized.cc,
-      bcc: normalized.bcc,
-      subject: normalized.subject.slice(0, 80),
       resendId: data.id,
     }));
 
+    if(typeof data.id!=="string"||!data.id)return jsonResponse({error:"Send status unknown. Verify before retrying."},502);
     return jsonResponse({ success: true, id: data.id });
   } catch (error) {
-    return jsonResponse({ error: error.message || "Unexpected error" }, 500);
+    if(error instanceof HttpError)return jsonResponse({error:error.message},error.status);
+    return jsonResponse({ error: "Sending temporarily unavailable" }, 503);
   }
 }
 
@@ -305,7 +342,7 @@ async function safeEqualBearer (headerValue, expected) {
 
 async function safeReadJson (response) {
   const contentType = response.headers.get("Content-Type") || "";
-  const text = await response.text();
+  let text;try{text = new TextDecoder().decode(await readBytes(response.body, 65536));}catch{return {message:"Provider response could not be verified"};}
   if (!contentType.toLowerCase().includes("application/json") || !text) {
     return { message: text || `HTTP ${response.status} with non-JSON body` };
   }
@@ -344,8 +381,10 @@ function normalizeEmailPayload (payload) {
   if (subject && new TextEncoder().encode(subject).length > MAX_SUBJECT_BYTES) {
     return { error: "Subject is too long." };
   }
-  const html = sanitizeHtml(String(payload.html || "").trim());
-  const text = String(payload.text || "").trim();
+  const rawHtml=typeof payload.html==="string"?payload.html.trim():"";
+  const text=typeof payload.text==="string"?payload.text.trim():"";
+  if(new TextEncoder().encode(rawHtml).length+new TextEncoder().encode(text).length>2*1024*1024)return {error:"Message body exceeds 2 MiB."};
+  const html = sanitizeHtml(rawHtml);
   const attachments = normalizeAttachments(payload.attachments);
 
   if (!to.length) return { error: "At least one recipient is required." };
@@ -375,6 +414,7 @@ function normalizeEmailPayload (payload) {
 function normalizeAddressList (value) {
   if (!value) return [];
   const values = Array.isArray(value) ? value : String(value).split(/[,\n;]/);
+  if(values.length>50)return Array(51).fill("invalid");
   // 去重，避免重复收件人触发 Resend 配额或被收件方判定为垃圾邮件。
   const seen = new Set();
   const result = [];
@@ -389,18 +429,16 @@ function normalizeAddressList (value) {
 }
 
 function normalizeAttachments (value) {
-  if (!Array.isArray(value)) return { files: [] };
+  if(value===undefined||value===null)return {files:[]};
+  if(!Array.isArray(value)||value.length>30)return {error:"Invalid attachments or attachment count exceeds 30."};
 
   let totalBytes = 0;
   const files = [];
   for (const item of value) {
     // 剥离路径分隔符与控制字符，防止路径穿越或非法文件名进入 Resend/收件方。
-    const filename = String(item.filename || "")
-      .replace(/[\\/]/g, "_")
-      .replace(/[\r\n\t\u0000-\u001F\u007F]/g, "")
-      .trim();
-    const content = String(item.content || "");
-    if (!filename || !content) continue;
+    const filename=safeFilename(item?.filename);
+    const content=typeof item?.content==="string"?item.content:"";
+    if(!content||!validBase64(content))return {error:"Invalid attachment encoding."};
 
     // 不信任客户端提供的 size；按 base64 实际长度计算解码后字节数。
     const base64Len = content.length;
@@ -414,7 +452,7 @@ function normalizeAttachments (value) {
     files.push({
       filename,
       content,
-      content_type: String(item.contentType || item.content_type || "application/octet-stream"),
+      content_type: /^[a-zA-Z0-9!#$&^_.+-]+\/[a-zA-Z0-9!#$&^_.+-]+$/.test(String(item.contentType || item.content_type || "")) ? String(item.contentType || item.content_type) : "application/octet-stream",
     });
   }
 
@@ -448,48 +486,28 @@ function stripHtml (html) {
     .trim();
 }
 
-// 邮件 html 正文轻量 sanitize：保留常见格式标签与 inline style（邮件样式必需），
-// 但移除 <script>、<iframe>、<object>、<embed>、on* 事件处理器、javascript:/data: URL 等
-// 可被用于 XSS 或 BEC 攻击的载体。这不是完整的 sanitizer（完整方案需 DOM 解析），
-// 但能挡住最常见的注入。发件人本身已通过 Access 鉴权，这里是纵深防御。
-const SAFE_HTML_TAGS = /^(a|abbr|b|bdi|bdo|blockquote|br|caption|cite|code|dd|del|dfn|div|dl|dt|em|figcaption|figure|font|h[1-6]|hr|i|img|ins|kbd|li|mark|ol|p|pre|q|s|samp|small|span|strong|sub|sup|table|tbody|td|tfoot|th|thead|tr|u|ul|var|wbr)$/i;
-const DANGEROUS_URL_PROTOCOLS = /^(javascript|data|vbscript|file):/i;
-
-function sanitizeHtml (html) {
+// Parser-based allowlist: plain HTML data only; no executable or HTML event attributes.
+function sanitizeHtml(html) {
   if (!html) return "";
-  let out = html;
-  // 移除危险整块标签及其内容。
-  out = out.replace(/<script[\s\S]*?<\/script>/gi, "")
-    .replace(/<iframe[\s\S]*?<\/iframe>/gi, "")
-    .replace(/<object[\s\S]*?<\/object>/gi, "")
-    .replace(/<embed[\s\S]*?<\/embed>/gi, "")
-    .replace(/<applet[\s\S]*?<\/applet>/gi, "")
-    .replace(/<form[\s\S]*?<\/form>/gi, "");
-  // 逐标签处理：移除非白名单标签（保留内容）与 on* 事件处理器、危险属性。
-  out = out.replace(/<\/?([a-zA-Z][a-zA-Z0-9]*)\b([^>]*)>/g, (whole, tag, attrs) => {
-    if (!SAFE_HTML_TAGS.test(tag)) return ""; // 非白名单标签：删除标签本身（保留内部文本）
-    if (whole.startsWith("</")) return `</${tag.toLowerCase()}>`;
-    // 过滤属性：移除 on* 事件、javascript:/data: URL、style 中的 expression。
-    const cleanedAttrs = attrs.replace(/\s+on\w+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, "")
-      .replace(/(href|src)\s*=\s*("[^"]*"|'[^']*'|[^\s>]+)/gi, (m, attr, val) => {
-        const v = val.replace(/^["']|["']$/g, "");
-        if (/^\s*javascript:/i.test(v) || /^\s*data:/i.test(v) || /^\s*vbscript:/i.test(v) || /^\s*file:/i.test(v)) {
-          return "";
-        }
-        return m;
-      })
-      .replace(/expression\s*\(/gi, "expression(");
-    return `<${tag.toLowerCase()}${cleanedAttrs}>`;
-  });
-  // 移除残留的注释（IE 条件注释可执行脚本）。
-  out = out.replace(/<!--[\s\S]*?-->/g, "");
-  return out.trim();
+  return cleanHtml(html, {
+    allowedTags: ["a","b","strong","i","em","u","s","del","blockquote","br","p","div","span","font","h1","h2","h3","h4","h5","h6","ol","ul","li","hr","pre","code","table","thead","tbody","tfoot","tr","td","th","sub","sup","img"],
+    allowedAttributes: {a:["href","title"],img:["src","alt","width","height"],font:["color","size","face"],td:["colspan","rowspan"],th:["colspan","rowspan"],"*":["style","align"]},
+    allowedSchemes:["https","http","mailto"],allowedSchemesByTag:{img:["https","http"]},allowProtocolRelative:false,
+    allowedStyles:{"*":{
+      color:[/^#[0-9a-f]{3,8}$/i,/^[a-z]+$/i,/^rgba?\([0-9., %]+\)$/i],
+      "background-color":[/^#[0-9a-f]{3,8}$/i,/^[a-z]+$/i,/^rgba?\([0-9., %]+\)$/i],
+      "font-weight":[/^(normal|bold|[1-9]00)$/],"font-style":[/^(normal|italic|oblique)$/],
+      "font-size":[/^[0-9.]+(px|pt|em|rem|%)$/],"text-decoration":[/^(none|underline|line-through)$/],
+      "text-align":[/^(left|right|center|justify)$/],"margin-left":[/^[0-9.]+(px|em|rem)$/],
+      "padding-left":[/^[0-9.]+(px|em|rem)$/],"white-space":[/^(normal|pre|pre-wrap)$/]
+    }}, nestingLimit:40,disallowedTagsMode:"discard"
+  }).trim();
 }
 
 function jsonResponse (body, status = 200, extraHeaders = {}) {
   return new Response(JSON.stringify(body), {
     status,
-    headers: { ...JSON_HEADERS, ...extraHeaders },
+    headers: { ...JSON_HEADERS, "Cache-Control":"private, no-store", "X-Content-Type-Options":"nosniff", ...extraHeaders },
   });
 }
 
@@ -1346,6 +1364,8 @@ function renderComposePage (request, env, accessUser, nonce) {
     });
 
     // 附件添加公共逻辑：fileInput change 与 drop 共用，含大小校验。
+    let previousSendBody = null;
+    let previousSendKey = null;
     async function addAttachmentFiles(files) {
       const existingBytes = state.attachments.reduce((sum, file) => sum + file.size, 0);
       const selectedBytes = files.reduce((sum, file) => sum + file.size, 0);
@@ -1422,10 +1442,12 @@ function renderComposePage (request, env, accessUser, nonce) {
       const controller = new AbortController();
       const timeout = setTimeout(() => controller.abort(), 20_000);
       try {
+        const requestBody = JSON.stringify(payload);
+        if(previousSendBody!==requestBody){previousSendBody=requestBody;previousSendKey=crypto.randomUUID();}
         const response = await fetch("/api/send", {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(payload),
+          headers: { "Content-Type": "application/json", "Idempotency-Key": previousSendKey },
+          body: requestBody,
           signal: controller.signal,
         });
         const data = await response.json();
@@ -1447,6 +1469,7 @@ function renderComposePage (request, env, accessUser, nonce) {
     });
 
     function resetComposeForm() {
+      previousSendBody=null;previousSendKey=null;
       state.to = [];
       state.cc = [];
       state.bcc = [];
