@@ -1,4 +1,6 @@
 # Copy to a private deployment config (do not commit actual resource IDs).
+# Set name to the exact existing Worker name for an in-place update.
+keep_vars = true
 name = 'cloudflare-resend-email-gateway-webmail-test'
 main = 'index.js'
 compatibility_date = '2026-06-10'

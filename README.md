@@ -18,12 +18,12 @@ A secure, lightweight serverless email gateway running on Cloudflare Workers, po
 
 ### ⚙️ Environment Variables Configuration
 
-After deploying to Cloudflare Workers, configure the following variables in **Settings -> Variables**:
+After deploying to Cloudflare Workers, configure the following variables in **Settings → Runtime variables and secrets → Production** (not Build variables):
 
 | Variable             | Type         | Description                                                                                                                      |
 | :------------------- | :----------- | :------------------------------------------------------------------------------------------------------------------------------- |
 | `RESEND_API_KEY`     | **Secret**   | Your API Key generated from the Resend dashboard.                                                                                |
-| `CLIENT_TOKEN`       | **Secret**   | Optional. A secure random token used to authenticate the legacy `POST /` API. The Access-protected compose page does not use it. |
+| `CLIENT_TOKEN`       | **Secret**   | Optional. A secure random token used to authenticate the legacy `POST /api/legacy` API. The Access-protected compose page does not use it. |
 | `FROM_EMAIL`         | **Variable** | The sender identity (e.g., `Notification <i@yourdomain.com>`).                                                                   |
 | `ACCESS_TEAM_DOMAIN` | **Variable** | Your Access team domain, for example `https://<team>.cloudflareaccess.com`.                                                      |
 | `ACCESS_AUD`         | **Variable** | The **Application Audience (AUD) Tag** from your Zero Trust Access application.                                                  |
@@ -122,3 +122,75 @@ The legacy token API is available at `POST /api/legacy` (moved from `POST /` to 
 ## Optional Webmail v2
 
 The existing send-only gateway remains the default. An optional Webmail mode supports Cloudflare Email Routing, private R2, D1 mailboxes, inbox, drafts and Resend sending. See [design](docs/webmail-design.md) and [isolated deployment guide](docs/webmail-deployment.md). Do not change existing MX records before end-to-end tests.
+
+
+## Deploy Webmail (D1 + R2)
+
+### 1. Prepare your private configuration
+
+```bash
+git clone https://github.com/yukaiquan/cloudflare-resend-email-gateway.git
+cd cloudflare-resend-email-gateway
+npm ci
+npx wrangler login
+cp -n wrangler.webmail.example.toml wrangler.webmail.local.toml
+```
+
+In Cloudflare, create a D1 database and private R2 bucket, or reuse your existing ones. Edit **`wrangler.webmail.local.toml`**: set `name` to the exact Worker name (the example is a separate test Worker), `database_name`, `database_id`, and `bucket_name` to the intended resources. Keep `keep_vars = true`, `workers_dev = false`, `MAIL_DB`, `MAIL_OBJECTS`, and the two-minute Cron schedule. For a new installation, leave `WEBMAIL_ENABLED` off until storage, access and schema are ready.
+
+The local TOML is ignored by Git; never force-add it. Keep `RESEND_API_KEY` and `CLIENT_TOKEN` out of all TOML files and Git. Check before committing:
+
+```bash
+git check-ignore -v wrangler.webmail.local.toml
+git ls-files -- wrangler.webmail.local.toml # must produce no output
+```
+
+### 2. Initialize the database and deploy
+
+Confirm the local configuration points to the desired database first. Both migrations are required; Wrangler tracks which have already been applied.
+
+```bash
+npx wrangler d1 migrations list MAIL_DB --config wrangler.webmail.local.toml --remote
+npx wrangler d1 migrations apply MAIL_DB --config wrangler.webmail.local.toml --remote
+npm test
+npm run test:security
+npm run test:browser
+npx wrangler deploy --dry-run --config wrangler.webmail.local.toml
+npx wrangler deploy --config wrangler.webmail.local.toml
+```
+
+The browser test exercises the actual Wrangler production bundle with synthetic mail and Access identities; set `CHROME_PATH` if Chrome is installed elsewhere. No real email is sent by the tests.
+
+### 3. Configure the Worker runtime
+
+In **Workers & Pages → your Worker → Settings → Runtime variables and secrets → Production**, add or retain:
+
+| Name | Type | Value |
+|---|---|---|
+| `ACCESS_TEAM_DOMAIN` | Variable | Zero Trust team URL (`https://<team>.cloudflareaccess.com`) |
+| `ACCESS_AUD` | Variable | Audience tag of the Access application protecting the Webmail hostname |
+| `FROM_EMAIL` | Variable | Verified Resend sender, e.g. `Support <support@example.com>` |
+| `RESEND_API_KEY` | Secret | Resend send API key |
+| `CLIENT_TOKEN` | Secret | Only needed by the legacy API |
+| `WEBMAIL_ENABLED` | Variable | `1` once the schema and bindings are ready |
+
+Cloudflare Build variables are **not** Worker runtime bindings. Bind `MAIL_DB` to the selected D1 and `MAIL_OBJECTS` to the private R2 bucket; check Cron `*/2 * * * *`. Use a custom hostname protected by a specific Zero Trust Access allow policy, not public bypass. Do not enable R2 public access.
+
+### 4. Assign mailboxes and enable incoming mail
+
+Open Webmail after login. If no mailbox is assigned, the page displays your own Access issuer and subject. In the selected D1 console, create a mailbox and assign that exact identity (replace the following placeholders; do not insert duplicates):
+
+```sql
+INSERT INTO mailboxes(id,address,display_name,inbound_enabled,outbound_enabled,created_at)
+VALUES ('support','support@example.com','Support',1,1,unixepoch()*1000);
+INSERT INTO mailbox_members(mailbox_id,issuer,subject,role,created_at)
+VALUES ('support','https://TEAM.cloudflareaccess.com','ACCESS_SUBJECT','admin',unixepoch()*1000);
+```
+
+The address must be authorized by Resend for outgoing mail. In **Email Routing → Routing rules**, choose the exact recipient address and action **Send to a Worker**, select this Worker. Test on an independent domain/subdomain first; do not overwrite MX records for an existing mail service. Refresh Webmail after a test message, verify receipt and reply. See the [full deployment and rollback guide](docs/webmail-deployment.md).
+
+### 5. Subsequent GitHub automatic deployments
+
+The public `wrangler.toml` declares `keep_vars = true`, the two binding names and Cron, without actual resource IDs or secrets. Wrangler 4.45+ [reuses existing bindings by name](https://developers.cloudflare.com/changelog/post/2025-10-24-automatic-resource-provisioning/). First-time deployments may provision new resources. For your existing Worker, verify both bindings are correct before pushing and again after deployment; if a resource is newly provisioned unexpectedly, do not enable Webmail until the intended bindings and schema are restored. The production Git build deploy command can remain `npx wrangler deploy`. The ignored local configuration is only used when you explicitly pass `--config wrangler.webmail.local.toml`.
+
+For strict resource pinning, disable automatic production deployments or provide the private config as a protected Cloudflare Build secret and reconstruct the file during build; do not publish it. Do not use the default `wrangler.toml` to migrate a remote database by binding name: use the private configuration with the exact D1 ID. Production secrets remain in the runtime settings. If Access is not configured, first check the runtime variables, not the Build variables.

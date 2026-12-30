@@ -1,3 +1,4 @@
+keep_vars = true
 name = 'cloudflare-resend-email-gateway'
 main = "index.js"
 compatibility_date = "2026-06-10"
@@ -9,5 +10,16 @@ workers_dev = false
 # ACCESS_TEAM_DOMAIN = "https://<your-team>.cloudflareaccess.com"
 # ACCESS_AUD = "<Zero Trust 应用的 Application Audience (AUD) Tag>"
 
-# Webmail is opt-in. Existing deployments remain compose-only by default.
-# See wrangler.webmail.example.toml for D1/R2 and Cron bindings.
+# Webmail remains opt-in through the runtime WEBMAIL_ENABLED variable.
+# Wrangler >=4.45 inherits existing bindings by name; no account-specific IDs
+# or bucket names are stored in Git. On first deployment it may provision
+# resources. For explicit resource selection, use the ignored local config.
+[[d1_databases]]
+binding = "MAIL_DB"
+migrations_dir = "migrations"
+
+[[r2_buckets]]
+binding = "MAIL_OBJECTS"
+
+[triggers]
+crons = ["*/2 * * * *"]

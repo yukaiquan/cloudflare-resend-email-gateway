@@ -11,7 +11,7 @@ npm run test:browser      # 本地 Chrome；非 macOS 设置 CHROME_PATH
 npx wrangler deploy --dry-run --config wrangler.webmail.example.toml --outdir /tmp/webmail-build
 ```
 
-`npm test` 检查 envelope 收件、MIME 中文、附件、权限、草稿、发送重试和实际 Worker JWT 验证。Chrome 测试宽度 1440/375，不需要 Cloudflare 登录、不发送真实邮件。
+`npm test` 检查 envelope 收件、MIME 中文、附件、权限、草稿、发送重试和实际 Worker JWT 验证。Chrome 测试使用实际 Wrangler 生产构建包，宽度 1440/375，不需要 Cloudflare 登录、不发送真实邮件。
 
 ## 2. 资源（独立测试账户/环境）
 
@@ -23,10 +23,10 @@ npx wrangler r2 bucket create webmail-test-private
 cp wrangler.webmail.example.toml wrangler.webmail.local.toml
 ```
 
-编辑 local 配置填实际 D1 ID、专用 Worker 名称、R2 bucket、已验证 Resend 测试 From 地址、Access Team Domain 与 AUD，保持 `workers_dev=false`。不要把真实密钥或 local 配置提交 Git。控制台部署同样可以通过 Worker Bindings 增加 `MAIL_DB`（D1）和 `MAIL_OBJECTS`（R2）、设置 `WEBMAIL_ENABLED=1` 并配置每 2 分钟 Cron Trigger；务必先应用 migration。使用 CLI 时显式指定配置和远端目标：
+编辑 local 配置填实际 D1 ID、专用 Worker 名称、R2 bucket、已验证 Resend 测试 From 地址、Access Team Domain 与 AUD，保持 `workers_dev=false` 和 `keep_vars=true`。不要把真实密钥或 local 配置提交 Git。控制台部署同样可以通过 Worker Bindings 增加 `MAIL_DB`（D1）和 `MAIL_OBJECTS`（R2）、设置 `WEBMAIL_ENABLED=1` 并配置每 2 分钟 Cron Trigger；务必先应用 migration。使用 CLI 时显式指定配置和远端目标：
 
 ```bash
-npx wrangler d1 migrations apply webmail-test-db --config wrangler.webmail.local.toml --remote
+npx wrangler d1 migrations apply MAIL_DB --config wrangler.webmail.local.toml --remote
 npx wrangler secret put RESEND_API_KEY --config wrangler.webmail.local.toml
 # 如需独立测试旧 API：npx wrangler secret put CLIENT_TOKEN --config wrangler.webmail.local.toml
 npx wrangler deploy --config wrangler.webmail.local.toml
@@ -76,3 +76,7 @@ VALUES ('REPLACE_MAILBOX_UUID','https://TEAM.cloudflareaccess.com','REPLACE_ACCE
 旧独立网关（不启用 D1）仍须通过 Cloudflare 边缘限流；只允许 OATDB 服务器 IP 或 Access Service Token 访问 `/api/legacy`，保留 Client Token 二次鉴权。使用权限仅限发送域的 Resend API Key。Access 应用使用精确 AUD、限制信任人员、合理会话时长；不覆盖除 `/api/legacy` 之外的 Access 规则。D1/R2 每日配额不是总存储上限，须配置用量告警、备份和明确保留策略，未经确认不永久删除邮件。当前所有入站发件人均明确显示为未独立验证，禁用仅凭 MIME Message-ID/References 的自动合并；待独立真实 Cloudflare MX 测试并实现 RFC 8601 解析后才可以显示认证域对齐结果。
 
 本地安全测试：`npm run test:security`。详见 [安全审计与整改记录](security-audit-20261229.md)。
+
+## 6. GitHub 自动部署与私有配置
+
+参见 [README 的部署说明](../README_zh.md#webmail-收发件部署d1--r2)。公开配置仅声明绑定名、Cron 和 `keep_vars = true`；私有 TOML 已被忽略，远程迁移应显式使用实际数据库 ID。推送前后验证生产绑定，运行时变量不能只配置在 Build 变量中。

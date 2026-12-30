@@ -18,12 +18,12 @@
 
 ## ⚙️ ☁️ 云端环境变量配置
 
-代码成功部署到 Cloudflare Workers 后，需要在后台的 **Settings -> Variables（设置 -> 变量）** 中配置以下变量：
+代码成功部署到 Cloudflare Workers 后，需要在后台的 **设置 → 运行时变量和密钥 → 生产**（不是构建变量） 中配置以下变量：
 
 | 变量名               | 类型                | 说明                                                                                |
 | :------------------- | :------------------ | :---------------------------------------------------------------------------------- |
 | `RESEND_API_KEY`     | **Secret (加密)**   | 填写从 Resend 后台申请的 API 密钥。                                                 |
-| `CLIENT_TOKEN`       | **Secret (加密)**   | 可选。旧版 `POST /` API 使用的 Bearer 鉴权令牌；Access 保护的写信页面不需要填写它。 |
+| `CLIENT_TOKEN`       | **Secret (加密)**   | 可选。旧版 `POST /api/legacy` API 使用的 Bearer 鉴权令牌；Access 保护的写信页面不需要填写它。 |
 | `FROM_EMAIL`         | **Variable (文本)** | 你的发信人展示文本与真实邮箱（例如：`通知机器人 <i@mydomain.com>`）。               |
 | `ACCESS_TEAM_DOMAIN` | **Variable (文本)** | 你的 Access team 域名，例如 `https://<team>.cloudflareaccess.com`。                 |
 | `ACCESS_AUD`         | **Variable (文本)** | Zero Trust Access 应用的 **Application Audience (AUD) Tag**。                       |
@@ -129,3 +129,80 @@ https://email.example.com/
 ## 可选 Webmail v2
 
 默认保持原发件网关；可选 Webmail 支持 Cloudflare Email Routing 收件、私有 R2、D1 邮件索引、收件箱、草稿和 Resend 发件。参见 [设计文档](docs/webmail-design.md) 和 [独立测试部署指南](docs/webmail-deployment.md)。真实测试完成之前不要修改正式域名 MX。
+
+
+## Webmail 收发件部署（D1 + R2）
+
+### 1. 准备本地私有配置
+
+```bash
+git clone https://github.com/yukaiquan/cloudflare-resend-email-gateway.git
+cd cloudflare-resend-email-gateway
+npm ci
+npx wrangler login
+cp -n wrangler.webmail.example.toml wrangler.webmail.local.toml
+```
+
+在 Cloudflare 创建或复用 D1 数据库、私有 R2 存储桶。编辑 **`wrangler.webmail.local.toml`**：
+
+- `name`：填写目标 Worker 的准确名称。模板默认是独立测试 Worker；更新原有生产 Worker 时改为其实际名称。
+- `database_name`、`database_id`：填实际 D1 名称及 ID。
+- `bucket_name`：填实际 R2 桶名称。
+- 保留 `keep_vars = true`、`workers_dev = false`、绑定名 `MAIL_DB`、`MAIL_OBJECTS` 和每两分钟一次的 Cron。新安装先不要开启 Webmail，完成存储、迁移和鉴权配置后再开启。
+
+本地 TOML 已在 `.gitignore` 中，不会被正常 Git 提交或推送；不要使用 `git add -f` 强制添加。Resend API Key、Client Token 只配置在 Worker 运行时密钥中，不写入任何 TOML。提交前可核对：
+
+```bash
+git check-ignore -v wrangler.webmail.local.toml
+git ls-files -- wrangler.webmail.local.toml # 应无输出
+```
+
+### 2. 初始化数据库并部署
+
+先确认 local 配置指向预期数据库。需要执行全部迁移（`0001_webmail.sql` 和 `0002_security.sql`），已执行的迁移不会重复执行。
+
+```bash
+npx wrangler d1 migrations list MAIL_DB --config wrangler.webmail.local.toml --remote
+npx wrangler d1 migrations apply MAIL_DB --config wrangler.webmail.local.toml --remote
+npm test
+npm run test:security
+npm run test:browser
+npx wrangler deploy --dry-run --config wrangler.webmail.local.toml
+npx wrangler deploy --config wrangler.webmail.local.toml
+```
+
+Chrome 测试使用实际 Wrangler 生产构建包及模拟鉴权、邮件数据，不会真实发信。Chrome 路径不同可设置 `CHROME_PATH`。
+
+### 3. Cloudflare 控制台运行时配置
+
+进入 **Workers 和 Pages → 对应 Worker → 设置 → 运行时变量和密钥 → 生产**，添加或保留：
+
+| 名称 | 类型 | 值 |
+|---|---|---|
+| `ACCESS_TEAM_DOMAIN` | 变量 | Zero Trust 团队域名 `https://<team>.cloudflareaccess.com` |
+| `ACCESS_AUD` | 变量 | Webmail 对应 Access 应用的 Audience Tag |
+| `FROM_EMAIL` | 变量 | Resend 已验证发件地址，如 `Support <support@example.com>` |
+| `RESEND_API_KEY` | 密钥 | Resend 发件 API Key |
+| `CLIENT_TOKEN` | 密钥 | 仅旧版 API 使用 |
+| `WEBMAIL_ENABLED` | 变量 | 迁移和存储绑定就绪后设为 `1` |
+
+**构建变量与运行时变量不同**，仅配置在「构建 → 变量和机密」会导致 Worker 无法读取 Access 配置。检查绑定 `MAIL_DB`（D1）、`MAIL_OBJECTS`（R2），以及 Cron `*/2 * * * *`。Webmail 自定义域名必须用 Zero Trust Access 保护，仅允许指定用户登录；R2 不开启公开访问。
+
+### 4. 分配邮箱并配置收件
+
+登录网站。如果显示未分配邮箱，页面会显示当前用户的 Access issuer 和 subject。在目标 D1 的控制台执行以下 SQL（替换示例值，已有记录不要重复插入）：
+
+```sql
+INSERT INTO mailboxes(id,address,display_name,inbound_enabled,outbound_enabled,created_at)
+VALUES ('support','support@example.com','Support',1,1,unixepoch()*1000);
+INSERT INTO mailbox_members(mailbox_id,issuer,subject,role,created_at)
+VALUES ('support','https://TEAM.cloudflareaccess.com','ACCESS_SUBJECT','admin',unixepoch()*1000);
+```
+
+发件地址应已通过 Resend 验证。进入 **Email Routing → 路由规则**，为准确的收件地址添加「发送到 Worker」并选中目标 Worker。优先用独立测试域名/子域，不要直接覆盖正在使用的邮件服务的 MX 记录。测试收件、附件、回复和发送状态。详见 [完整部署与回退指南](docs/webmail-deployment.md)。
+
+### 5. 后续 GitHub 自动部署
+
+公开仓库的 `wrangler.toml` 只声明 `keep_vars = true`、两个绑定名及 Cron，不写实际资源 ID、桶名或密钥。Wrangler 4.45+ [支持按绑定名复用 Worker 已绑定的资源](https://developers.cloudflare.com/changelog/post/2025-10-24-automatic-resource-provisioning/)，首次部署可能自动创建资源。现有 Worker 推送前后均应确认 D1/R2 指向正确的资源；若异常创建了新资源，先恢复正确绑定和迁移状态，再启用 Webmail。
+
+GitHub 自动构建的部署命令可继续使用 `npx wrangler deploy`。本地私有文件只在显式指定 `--config wrangler.webmail.local.toml` 时生效。若需严格固定资源 ID，可以关闭自动生产部署、改为本地显式配置部署，或将私有配置放入受保护的 Cloudflare 构建密钥并在构建时生成文件，不能将其公开提交。远端数据库迁移务必使用包含实际 D1 ID 的本地配置，不依赖自动绑定。运行时密钥仍留在 Cloudflare。
